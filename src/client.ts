@@ -1,4 +1,4 @@
-import { PedraError } from "./errors";
+import { PedraError, PedraApiError } from "./errors";
 import { postJson, pick, resolveFetch, DEFAULT_BASE_URL } from "./http";
 import {
   requestAccess,
@@ -53,6 +53,12 @@ import type {
   FurnishSameRoomParams,
   SameRoomJob,
   WaitForFurnishSameRoomOptions,
+  CreateVideoChatParams,
+  SendVideoChatMessageParams,
+  VideoChat,
+  GetVideoChatOptions,
+  WaitForVideoChatOptions,
+  AddLocalVideosResponse,
 } from "./types";
 
 const DEFAULT_TIMEOUT = 600_000; // 10 min — createVideo blocks server-side until rendered.
@@ -67,6 +73,14 @@ const PANORAMA_MIME_BY_EXT: Record<string, string> = {
   ".png": "image/png",
   ".webp": "image/webp",
 };
+
+// Walkthrough videos for a video chat: what the upload page takes.
+const VIDEO_MIME_BY_EXT: Record<string, string> = {
+  ".mp4": "video/mp4",
+  ".mov": "video/quicktime",
+  ".webm": "video/webm",
+};
+const MAX_VIDEO_BYTES = 2 * 1024 * 1024 * 1024;
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -626,6 +640,126 @@ export class Pedra {
     }
   }
 
+  /**
+   * Make a vertical reel from raw walkthrough videos by chatting with Pedra's
+   * video editor (the same chat as in the Pedra app). Pass the agent's request
+   * in their words as `message`, and the videos as public URLs, or upload
+   * local files first with {@link Pedra.addLocalVideos} and pass that
+   * `propertyId`. 10 credits per reel, charged when it renders, including up
+   * to 10 changes; then 1 credit per change. Returns right away with
+   * `status: "processing"`: use {@link Pedra.waitForVideoChat}. The reel also
+   * lands in the property in the app (`appUrl`). (`/create_video_chat`)
+   *
+   * ```ts
+   * const chat = await pedra.createVideoChat({ videoUrl, message: "Reel for Instagram, show the terrace first" });
+   * const done = await pedra.waitForVideoChat(chat.videoChatId);
+   * console.log(done.lastReply, done.videoUrl);
+   * ```
+   */
+  async createVideoChat(params: CreateVideoChatParams): Promise<VideoChat> {
+    return this.videoChat(await this.post("/create_video_chat", params));
+  }
+
+  /**
+   * Send the next message to a reel's chat: a change ("shorter", "female
+   * voice"), an answer, or more videos, photos or a listing link. Throws
+   * `PedraApiError` 409 while the previous message is still processing.
+   * (`/video_chat_message`)
+   */
+  async sendVideoChatMessage(params: SendVideoChatMessageParams): Promise<VideoChat> {
+    return this.videoChat(await this.post("/video_chat_message", params));
+  }
+
+  /**
+   * Read a reel's chat. With `waitSeconds`, the server holds the answer while
+   * it is processing (up to 50 s). Never spends credits. (`/video_chat_status`)
+   */
+  async getVideoChat(videoChatId: string, options: GetVideoChatOptions = {}): Promise<VideoChat> {
+    return this.videoChat(
+      await this.post("/video_chat_status", { videoChatId, waitSeconds: options.waitSeconds }),
+    );
+  }
+
+  /**
+   * Wait until the chat is no longer `"processing"` and return it (`ready`,
+   * `failed` or `waiting`: show `lastReply`). Throws a `PedraError` if it's
+   * still processing after `timeoutMs`.
+   */
+  async waitForVideoChat(
+    videoChatId: string,
+    options: WaitForVideoChatOptions = {},
+  ): Promise<VideoChat> {
+    const timeoutMs = options.timeoutMs ?? 900_000;
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const left = Math.floor((deadline - Date.now()) / 1000);
+      const chat = await this.getVideoChat(videoChatId, { waitSeconds: Math.max(0, Math.min(45, left)) });
+      if (chat.status !== "processing") return chat;
+      if (Date.now() >= deadline) {
+        throw new PedraError(`Video chat ${videoChatId} was still processing after ${timeoutMs}ms`);
+      }
+    }
+  }
+
+  /**
+   * Accept a paid proposal from `chat.proposals` (empty or furnish rooms,
+   * night, presenter…). Spends its `credits` (given back if it fails), so only
+   * after the user agreed. A new cut follows: wait for it again.
+   * (`/video_chat_confirm`)
+   */
+  async confirmVideoChatProposal(videoChatId: string, proposalId: string): Promise<VideoChat> {
+    return this.videoChat(await this.post("/video_chat_confirm", { videoChatId, proposalId }));
+  }
+
+  /** Make an earlier version (`chat.versions`) the current reel. Free. (`/video_chat_restore`) */
+  async restoreVideoChatVersion(videoChatId: string, versionId: string): Promise<VideoChat> {
+    return this.videoChat(await this.post("/video_chat_restore", { videoChatId, versionId }));
+  }
+
+  /**
+   * Upload walkthrough videos from local disk (Node only) through a
+   * `type: "video"` upload link on the property: MP4, MOV or WebM, up to 2 GB
+   * each, streamed (never held in memory). They wait there and go with the
+   * next {@link Pedra.createVideoChat} or {@link Pedra.sendVideoChatMessage}
+   * on that `propertyId`. Files that can't be uploaded are reported in
+   * `failed` rather than thrown.
+   */
+  async addLocalVideos(propertyId: string, paths: string[]): Promise<AddLocalVideosResponse> {
+    if (!propertyId) throw new PedraError("addLocalVideos: propertyId is required");
+    if (!Array.isArray(paths) || paths.length === 0) {
+      throw new PedraError("addLocalVideos: pass at least one file path");
+    }
+    const fs = await import("fs/promises");
+    const pathMod = await import("path");
+    const link = await this.createUploadLink({ propertyId, type: "video" });
+    const page = link.uploadUrl.split("?")[0].replace(/\/+$/, "");
+    const added: AddLocalVideosResponse["added"] = [];
+    const failed: AddLocalVideosResponse["failed"] = [];
+    // One at a time, in the order given: the chat reads them in that order.
+    for (const [order, path] of paths.entries()) {
+      const contentType = VIDEO_MIME_BY_EXT[pathMod.extname(path).toLowerCase()];
+      if (!contentType) {
+        failed.push({ path, error: "Unsupported file type: a video must be MP4, MOV or WebM" });
+        continue;
+      }
+      try {
+        const { size } = await fs.stat(path);
+        if (size > MAX_VIDEO_BYTES) throw new PedraError("File is larger than 2 GB");
+        const presign = await this.uploadPage(page, "presign", { contentType, size });
+        await putFile(String(presign.putUrl), path, size, contentType);
+        const done = await this.uploadPage(page, "complete", {
+          imageId: presign.imageId,
+          name: pathMod.basename(path),
+          order,
+        });
+        added.push({ path, key: String(done.imageId ?? presign.imageId) });
+      } catch (err) {
+        failed.push({ path, error: (err as Error).message });
+      }
+    }
+    return { propertyId: link.propertyId || propertyId, uploadUrl: link.uploadUrl, added, failed };
+  }
+
   /** Read the account's remaining credits and plan. Never deducts credits. */
   async credits(): Promise<CreditsResponse> {
     const data = await this.post("/credits", {});
@@ -674,6 +808,38 @@ export class Pedra {
     } as SameRoomJob;
   }
 
+  private videoChat(data: unknown): VideoChat {
+    return { ...(data as object), raw: data } as VideoChat;
+  }
+
+  /** The upload page's own calls (no API key: the link's token is the credential). */
+  private async uploadPage(
+    page: string,
+    action: "presign" | "complete",
+    body: object,
+  ): Promise<Record<string, unknown>> {
+    const res = await this.fetchImpl(`${page}/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let data: Record<string, unknown> = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = {};
+    }
+    if (!res.ok) {
+      throw new PedraApiError(
+        String(data.error ?? `Upload ${action} failed with status ${res.status}`),
+        res.status,
+        data,
+      );
+    }
+    return data;
+  }
+
   private tour(data: unknown): VirtualTour {
     return { ...(data as object), raw: data } as VirtualTour;
   }
@@ -710,4 +876,27 @@ function withHighFidelity<
     return { ...rest, highFidelity: preserveOriginalFraming };
   }
   return rest;
+}
+
+// PUT a file to a presigned URL as a stream, with its length (the bucket
+// refuses chunked uploads). Node's http, not fetch: a 2 GB body must not be buffered.
+async function putFile(url: string, path: string, size: number, contentType: string): Promise<void> {
+  const fs = await import("fs");
+  const mod = url.startsWith("https:") ? await import("https") : await import("http");
+  await new Promise<void>((resolve, reject) => {
+    const req = mod.request(
+      url,
+      { method: "PUT", headers: { "Content-Type": contentType, "Content-Length": size } },
+      (res) => {
+        res.resume();
+        res.on("end", () =>
+          res.statusCode && res.statusCode < 300
+            ? resolve()
+            : reject(new PedraError(`Upload failed with status ${res.statusCode}`)),
+        );
+      },
+    );
+    req.on("error", reject);
+    fs.createReadStream(path).on("error", reject).pipe(req);
+  });
 }

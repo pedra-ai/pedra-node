@@ -674,7 +674,7 @@ export interface DeleteVirtualTourResponse {
  * photos (2:1 images are detected and stored as 360° photos). `"360"`: only
  * 360° photos — use it for virtual tours.
  */
-export type UploadLinkType = "any" | "360";
+export type UploadLinkType = "any" | "360" | "video";
 
 export interface CreateUploadLinkParams {
   /** Property to upload into. Omit to create a new one named `name`. */
@@ -850,4 +850,131 @@ export interface WaitForFurnishSameRoomOptions {
   intervalMs?: number;
   /** Give up (throw a `PedraError`) after this many ms. Defaults to 900000 (15 min). */
   timeoutMs?: number;
+}
+
+// --- Video from chat ---------------------------------------------------------
+
+/**
+ * `"processing"`: reading the videos, writing or rendering (poll again).
+ * `"ready"`: a reel is out (`videoUrl`); `lastReply` says what was done.
+ * `"failed"`: no reel came out; `lastReply` says why.
+ * `"waiting"`: Pedra needs something first (a video, credits); `lastReply` says what.
+ */
+export type VideoChatStatus = "processing" | "ready" | "failed" | "waiting";
+
+/** What one chat message carries besides its text. */
+export interface VideoChatMaterial {
+  /** What the agent wants, in their words and language (max 4000 characters). */
+  message?: string;
+  /** Public URL of a walkthrough video (MP4, MOV or WebM, up to 2 GB). Copied into Pedra. */
+  videoUrl?: string;
+  /** Public URLs of walkthrough videos (max 20 per message). */
+  videoUrls?: string[];
+  /** Public URLs of photos of the home (JPEG, PNG or WebP). */
+  imageUrls?: string[];
+  /** Ids of photos already in the property. imageUrls + imageIds: max 30. */
+  imageIds?: string[];
+  /** Link to the listing: price and details are read from it. */
+  listingUrl?: string;
+}
+
+export interface CreateVideoChatParams extends VideoChatMaterial {
+  /**
+   * Property for the reel. Videos uploaded through its upload link
+   * (`createUploadLink({ type: "video" })` or {@link Pedra.addLocalVideos}) go
+   * with this message. Omit to create a new property.
+   */
+  propertyId?: string;
+  /** Name of the new property when no `propertyId` is given. */
+  propertyName?: string;
+}
+
+export interface SendVideoChatMessageParams extends VideoChatMaterial {
+  videoChatId: string;
+}
+
+/** A paid extra Pedra offers (empty or furnish rooms, night, presenter…). */
+export interface VideoChatProposal {
+  proposalId: string;
+  action: string;
+  /** Pedra's offer, in the chat's language. */
+  text: string;
+  /** What confirming it costs. Charged on confirm, given back if it fails. */
+  credits: number | null;
+  optionId?: string | null;
+  /** In `messages[].proposals` only: already answered. */
+  done?: boolean;
+}
+
+export interface VideoChatVersion {
+  versionId: string;
+  status: "rendering" | "ready" | "failed";
+  videoUrl: string | null;
+  duration: number | null;
+  createdAt: string;
+  /** The message that made it. */
+  request: string;
+}
+
+export interface VideoChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  at: string;
+  attachments?: { kind: string; name: string }[];
+  proposals?: VideoChatProposal[];
+  /** The message is a "not enough credits" notice. */
+  paywall?: boolean;
+  credits?: number;
+}
+
+/** A reel's chat, from every video chat method. */
+export interface VideoChat {
+  videoChatId: string;
+  propertyId: string;
+  /** The property in the Pedra app, where the reel can be edited too. */
+  appUrl: string;
+  status: VideoChatStatus;
+  /** While processing: what it's doing (e.g. "labelling", "rendering"). */
+  stage: string | null;
+  /** While processing: estimated seconds left. */
+  etaSeconds: number | null;
+  /** The current reel (vertical MP4). */
+  videoUrl: string | null;
+  duration: number | null;
+  currentVersionId: string | null;
+  /** Pedra's last message, to show the user word for word (null while processing). */
+  lastReply: string | null;
+  /** Open offers. Confirm one only after the user agreed to its price. */
+  proposals: VideoChatProposal[];
+  /** Credits the next change costs (0 for the first 10 changes). */
+  creditsForNextChange: number;
+  versions: VideoChatVersion[];
+  messages: VideoChatMessage[];
+  /** From {@link Pedra.confirmVideoChatProposal}: the confirmed proposal's price. */
+  proposalCredits?: number;
+  raw: unknown;
+}
+
+export interface GetVideoChatOptions {
+  /**
+   * While the chat is processing, the server holds the answer until it
+   * changes or this many seconds pass (0 to 50). Defaults to 0.
+   */
+  waitSeconds?: number;
+}
+
+export interface WaitForVideoChatOptions {
+  /** Give up (throw a `PedraError`) after this many ms. Defaults to 900000 (15 min). */
+  timeoutMs?: number;
+}
+
+/** Result of {@link Pedra.addLocalVideos}. */
+export interface AddLocalVideosResponse {
+  propertyId: string;
+  /** The upload link the files went through (also works in a browser for 24 h). */
+  uploadUrl: string;
+  /** Uploaded, waiting for the next video chat message on this property. */
+  added: { path: string; key: string }[];
+  failed: { path: string; error: string }[];
 }
