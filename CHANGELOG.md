@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **Reels from walkthrough videos** (video chat): `createVideoChat`,
+  `sendVideoChatMessage`, `getVideoChat` (with `waitSeconds` long-poll),
+  `waitForVideoChat`, `confirmVideoChatProposal` and
+  `restoreVideoChatVersion`. The same chat as "Video from chat" in the Pedra
+  app: send raw videos and a request in words, get a vertical reel back. 10
+  credits per reel including 10 changes, then 1 per change.
+- `addLocalVideos(propertyId, paths)`: stream MP4/MOV/WebM files (up to 2 GB)
+  into a property through a video upload link; they go with the next video
+  chat message on it.
+- `createUploadLink` takes `type: "video"`.
+
 ## 0.7.0
 
 - `furnishSameRoom` (`/furnish_same_room`): stage 2 to 10 photos of the same
