@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0
 
 - **Reels from walkthrough videos** (video chat): `createVideoChat`,
   `sendVideoChatMessage`, `getVideoChat` (with `waitSeconds` long-poll),
